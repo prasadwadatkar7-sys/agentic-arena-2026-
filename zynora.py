@@ -3,53 +3,101 @@
 import json
 import os
 import sqlite3
-import urllib.error
-import urllib.request
+import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="ZYNORA · INFRA-01 Self-Healing (FRIDAY)")
-from zynora_extras import router as extras_router
-app.include_router(extras_router)
+from zynora_ai import AutonomousBrain, LearningMemoryStore
+from zynora_cloud import CLOUD_CATALOG, CloudRegistry
+from zynora_monitor import EventHub, RealTimeMonitor, dispatch_webhook
 
-conn = sqlite3.connect("zynora_infra01.db", check_same_thread=False)
-conn.execute(
-    """
-    CREATE TABLE IF NOT EXISTS tickets (
-        idempotency_key TEXT PRIMARY KEY,
-        order_id TEXT NOT NULL,
-        status TEXT NOT NULL
+DB_PATH = Path(os.getenv("ZYNORA_DB_PATH", str(Path(__file__).resolve().parent / "zynora_infra01.db")))
+_db_lock = threading.RLock()
+_state_lock = threading.RLock()
+
+conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+with _db_lock:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tickets (
+            idempotency_key TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL,
+            status TEXT NOT NULL
+        )
+        """
     )
-    """
-)
-conn.execute(
-    """
-    CREATE TABLE IF NOT EXISTS incidents (
-        id TEXT PRIMARY KEY,
-        state TEXT NOT NULL,
-        brain_provider TEXT NOT NULL,
-        payload_json TEXT NOT NULL
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS incidents (
+            id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            brain_provider TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        )
+        """
     )
-    """
-)
-conn.commit()
+    conn.commit()
+    _initial_tickets = int(conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0])
 
 STATE: dict[str, Any] = {
     "simulation_only": True,
     "health_http_status": 200,
     "fault_mode": "none",
     "checkout_confirmations": 0,
-    "tickets_issued": 0,
+    "tickets_issued": _initial_tickets,
     "pending_orders": 0,
     "delayed_burst": 0,
     "duplicate_replays_blocked": 0,
     "approved_high_risk": False,
     "flap_count": 0,
 }
+
+CLOUDS = CloudRegistry()
+MEMORY = LearningMemoryStore(conn, _db_lock)
+BRAIN = AutonomousBrain(MEMORY)
+HUB = EventHub()
+
+
+def _snapshot_clouds() -> dict[str, dict[str, Any]]:
+    with _state_lock:
+        state_copy = dict(STATE)
+    return CLOUDS.snapshot_all(state_copy)
+
+
+def _auto_heal_target(target: str) -> dict[str, Any] | None:
+    if target == "on-prem":
+        return agent_heal(HealIn(approve_high_risk=False, preferred_brain="auto"), source="auto-healer")
+    return _heal_cloud_target(target, HealIn(approve_high_risk=False, preferred_brain="auto"), source="auto-healer")
+
+
+MONITOR = RealTimeMonitor(
+    snapshot_fn=_snapshot_clouds,
+    record_telemetry_fn=MEMORY.record_telemetry,
+    predict_fn=MEMORY.predict_risks,
+    auto_heal_fn=_auto_heal_target,
+    hub=HUB,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await MONITOR.start()
+    try:
+        yield
+    finally:
+        await MONITOR.stop()
+
+
+app = FastAPI(title="ZYNORA · INFRA-01 Self-Healing (FRIDAY)", lifespan=lifespan)
 
 
 class FaultIn(BaseModel):
@@ -58,123 +106,107 @@ class FaultIn(BaseModel):
     delayed_burst: int = Field(default=6, ge=0, le=200)
 
 
+class CloudFaultIn(BaseModel):
+    mode: str = Field(min_length=1)
+    pending_messages: int = Field(default=12, ge=0, le=500)
+
+
 class HealIn(BaseModel):
     approve_high_risk: bool = False
     preferred_brain: Literal["auto", "claude", "gpt", "local"] = "auto"
     force_partial_after_fix: bool = False
 
 
-class AutonomousBrain:
-    def reason(self, telemetry: dict[str, Any], preferred: str = "auto") -> tuple[str, dict[str, Any]]:
-        prompt = (
-            "You are ZYNORA INFRA-01 SRE brain. Return JSON with keys: "
-            "hypothesis, confidence, action, requires_approval. Telemetry: " + json.dumps(telemetry)
-        )
-        if preferred in ("auto", "claude") and os.getenv("ANTHROPIC_API_KEY"):
-            res = self._call_claude(prompt)
-            if res:
-                return "claude", res
-        if preferred in ("auto", "gpt") and os.getenv("OPENAI_API_KEY"):
-            res = self._call_gpt(prompt)
-            if res:
-                return "gpt", res
-        return "local-autonomous-brain", self._local(telemetry)
-
-    def _call_claude(self, prompt: str) -> dict[str, Any] | None:
-        body = json.dumps({
-            "model": os.getenv("ZYNORA_CLAUDE_MODEL", "claude-sonnet-4-5"),
-            "max_tokens": 300,
-            "messages": [{"role": "user", "content": prompt}],
-        }).encode()
-        req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
-            data=body,
-            headers={
-                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = json.loads(r.read().decode())
-                txt = "".join(b.get("text", "") for b in data.get("content", []))
-                return json.loads(txt)
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError):
-            return None
-
-    def _call_gpt(self, prompt: str) -> dict[str, Any] | None:
-        body = json.dumps({
-            "model": os.getenv("ZYNORA_GPT_MODEL", "gpt-4o-mini"),
-            "messages": [{"role": "user", "content": prompt}],
-            "response_format": {"type": "json_object"},
-        }).encode()
-        req = urllib.request.Request(
-            "https://api.openai.com/v1/chat/completions",
-            data=body,
-            headers={
-                "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
-                "Content-Type": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = json.loads(r.read().decode())
-                return json.loads(data["choices"][0]["message"]["content"])
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError):
-            return None
-
-    def _local(self, telemetry: dict[str, Any]) -> dict[str, Any]:
-        mode = telemetry["fault_mode"]
-        if mode == "db_lock_corruption":
-            return {"hypothesis": "HTTP 200 masks schema/lock failure.", "confidence": 0.93, "action": "reset_schema_migration", "requires_approval": True}
-        if mode == "replay_burst" or telemetry["delayed_burst"] > 0:
-            return {"hypothesis": "Replay burst saturating ticket queue.", "confidence": 0.94, "action": "replay_idempotent_batch", "requires_approval": False}
-        if mode == "stuck_queue" or telemetry["pending_orders"] >= 5:
-            return {"hypothesis": "Confirmed orders stuck without tickets.", "confidence": 0.91, "action": "drain_stuck_queue", "requires_approval": False}
-        return {"hypothesis": "Silent ticket drop after checkout.", "confidence": 0.95, "action": "pause_retry_storm", "requires_approval": False}
-
-
-BRAIN = AutonomousBrain()
+class MonitorConfigIn(BaseModel):
+    auto_heal_enabled: bool | None = None
+    interval_seconds: float | None = Field(default=None, ge=1.0, le=60.0)
 
 
 def _issue_ticket_idempotent(key: str, order_id: str) -> bool:
-    if conn.execute("SELECT 1 FROM tickets WHERE idempotency_key = ?", (key,)).fetchone():
-        STATE["duplicate_replays_blocked"] += 1
-        return False
-    conn.execute("INSERT INTO tickets VALUES (?, ?, ?)", (key, order_id, "ISSUED"))
-    conn.commit()
-    STATE["tickets_issued"] += 1
-    return True
+    with _db_lock, _state_lock:
+        if conn.execute("SELECT 1 FROM tickets WHERE idempotency_key = ?", (key,)).fetchone():
+            STATE["duplicate_replays_blocked"] += 1
+            return False
+        conn.execute("INSERT INTO tickets VALUES (?, ?, ?)", (key, order_id, "ISSUED"))
+        conn.commit()
+        STATE["tickets_issued"] += 1
+        return True
+
+
+def _recent_incidents(limit: int = 20) -> list[dict[str, Any]]:
+    safe_limit = max(1, min(limit, 100))
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT payload_json FROM incidents ORDER BY rowid DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+    items: list[dict[str, Any]] = []
+    for (raw,) in rows:
+        try:
+            items.append(json.loads(raw))
+        except ValueError:
+            continue
+    return items
+
+
+def _record_incident(inc_id: str, report: dict[str, Any]) -> None:
+    with _db_lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO incidents VALUES (?, ?, ?, ?)",
+            (
+                inc_id,
+                report["lifecycle_state"],
+                report.get("brain_provider", "local"),
+                json.dumps(report),
+            ),
+        )
+        conn.commit()
+
+
+def _emit_change(
+    source: str,
+    target: str,
+    category: str,
+    summary: str,
+    spoken_text: str,
+    diff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    event = MEMORY.record_change(source, target, category, summary, spoken_text, diff)
+    HUB.publish("change", event)
+    if category in ("approval_required", "alert", "auto_heal"):
+        dispatch_webhook(category, spoken_text, {"target": target, "diff": diff or {}})
+    return event
 
 
 def _healthy() -> bool:
-    return STATE["fault_mode"] == "none" and STATE["pending_orders"] == 0 and STATE["delayed_burst"] == 0
+    with _state_lock:
+        return (
+            STATE["fault_mode"] == "none"
+            and STATE["pending_orders"] == 0
+            and STATE["delayed_burst"] == 0
+        )
 
 
-@app.get("/health")
-def health() -> dict[str, Any]:
-    return {"http_status": 200, "component_health": "UP", "journey_healthy": _healthy(), "fault_mode": STATE["fault_mode"], "simulation_only": True}
+def _compute_diff(before: dict[str, Any], after: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    diff: dict[str, Any] = {}
+    for k in keys:
+        if before.get(k) != after.get(k):
+            diff[k] = {"from": before.get(k), "to": after.get(k)}
+    return diff
 
 
-@app.post("/sim/fault")
-def sim_fault(req: FaultIn) -> dict[str, Any]:
-    STATE["fault_mode"] = req.mode
-    STATE["approved_high_risk"] = False
-    STATE["pending_orders"] = 0 if req.mode == "none" else max(req.pending_orders, 6)
-    STATE["delayed_burst"] = max(req.delayed_burst, 4) if req.mode == "replay_burst" else 0
-    return {"injected": req.mode, "state": dict(STATE)}
-
-
-def evaluate_journey_health(state: dict, incidents: list[dict]) -> dict:
+def evaluate_journey_health(state: dict[str, Any], incidents: list[dict[str, Any]]) -> dict[str, Any]:
     pending = int(state.get("pending_orders", 0) or 0)
     delayed = int(state.get("delayed_burst", 0) or 0)
     fault_mode = str(state.get("fault_mode", "none") or "none")
 
-    unresolved_high_risk = [
-        row for row in incidents
-        if str(row.get("state", "")).upper() in {"PENDING_APPROVAL", "PARTIAL_RECOVERED"}
-    ]
+    unresolved_high_risk: list[dict[str, Any]] = []
+    for row in incidents:
+        row_state = str(row.get("lifecycle_state") or row.get("state") or "").upper()
+        if row_state in {"RESOLVED", "NOMINAL"}:
+            break
+        if row_state in {"PENDING_APPROVAL", "PARTIAL_RECOVERED", "ESCALATED"}:
+            unresolved_high_risk.append(row)
 
     checks = {
         "checkout_queue_drained": pending == 0,
@@ -184,7 +216,7 @@ def evaluate_journey_health(state: dict, incidents: list[dict]) -> dict:
     }
     journey_verified = all(checks.values())
 
-    remaining_issues = []
+    remaining_issues: list[str] = []
     if not checks["checkout_queue_drained"]:
         remaining_issues.append(f"pending_orders={pending} still stuck in checkout")
     if not checks["delayed_tickets_reconciled"]:
@@ -201,292 +233,502 @@ def evaluate_journey_health(state: dict, incidents: list[dict]) -> dict:
         "remaining_issues": remaining_issues,
     }
 
-@app.post("/agent/heal")
-def agent_heal(req: HealIn | None = None) -> dict[str, Any]:
-    req = req or HealIn()
-    inc_id = f"INC-{uuid.uuid4().hex[:8].upper()}"
-    telemetry = {"fault_mode": STATE["fault_mode"], "pending_orders": STATE["pending_orders"], "delayed_burst": STATE["delayed_burst"]}
 
-    if _healthy():
-        report = {"incident_id": inc_id, "lifecycle_state": "NOMINAL", "verification_result": "PASS", "friday_briefing": "FRIDAY: All clear. Journey verified PASS."}
+def _build_full_snapshot() -> dict[str, Any]:
+    with _state_lock:
+        state_copy = dict(STATE)
+    clouds = CLOUDS.snapshot_all(state_copy)
+    return {
+        "health": evaluate_journey_health(state_copy, _recent_incidents(20)),
+        "state": state_copy,
+        "clouds": clouds,
+        "predictions": MEMORY.predict_risks(clouds, False),
+        "alerts": MEMORY.list_alerts(include_ack=False, limit=20),
+        "memory": MEMORY.list_memory(20),
+        "changes": MEMORY.list_changes(20),
+        "monitor": MONITOR.status(),
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    with _state_lock:
+        state_copy = dict(STATE)
+        healthy = _healthy()
+    verification = evaluate_journey_health(state_copy, _recent_incidents(20))
+    clouds = CLOUDS.snapshot_all(state_copy)
+    degraded_clouds = [p for p, st in clouds.items() if st.get("status") != "HEALTHY"]
+    return {
+        "http_status": 200,
+        "component_health": "UP",
+        "journey_healthy": healthy,
+        "fault_mode": state_copy["fault_mode"],
+        "simulation_only": True,
+        "state": state_copy,
+        "degraded_clouds": degraded_clouds,
+        "monitor": MONITOR.status(),
+        **verification,
+    }
+
+
+@app.post("/sim/fault")
+def sim_fault(req: FaultIn) -> dict[str, Any]:
+    with _state_lock:
+        before = dict(STATE)
+        was_unhealthy = not _healthy()
+        STATE["fault_mode"] = req.mode
+        STATE["approved_high_risk"] = False
+        STATE["pending_orders"] = 0 if req.mode == "none" else max(req.pending_orders, 6)
+        if req.mode == "none":
+            STATE["delayed_burst"] = 0
+        elif req.mode == "replay_burst":
+            STATE["delayed_burst"] = max(req.delayed_burst, 4)
+        else:
+            STATE["delayed_burst"] = req.delayed_burst if req.delayed_burst != 6 else 0
+        after = dict(STATE)
+
+    MONITOR.clear_gate_flag("on-prem")
+    diff = _compute_diff(before, after, ("fault_mode", "pending_orders", "delayed_burst", "approved_high_risk"))
+
+    if req.mode == "none":
+        MEMORY.ack_alerts_for_target("on-prem")
+        if was_unhealthy:
+            inc_id = f"INC-{uuid.uuid4().hex[:8].upper()}"
+            _record_incident(
+                inc_id,
+                {
+                    "incident_id": inc_id,
+                    "target": "on-prem",
+                    "brain_provider": "operator",
+                    "fault_mode": "none",
+                    "lifecycle_state": "NOMINAL",
+                    "authorized_action": "manual_reset",
+                    "verification_result": "PASS",
+                    "operator_explanation": "Operator reset simulation state.",
+                    "friday_briefing": "FRIDAY: Reset complete. All clear on On-Prem Core.",
+                },
+            )
+        spoken = "On-Prem Core has been reset to nominal. All pending orders and faults are cleared."
+        _emit_change("operator", "on-prem", "reset", "Reset On-Prem Core to nominal", spoken, diff)
     else:
-        brain_used, plan = BRAIN.reason(telemetry, req.preferred_brain)
-        action = plan["action"]
-        if plan["requires_approval"] and not (req.approve_high_risk or STATE["approved_high_risk"]):
+        spoken = (
+            f"Alert. Fault {req.mode.replace('_', ' ')} injected on On-Prem Core with "
+            f"{after['pending_orders']} pending orders and {after['delayed_burst']} delayed messages."
+        )
+        _emit_change("simulator", "on-prem", "fault_injected", f"Injected {req.mode}", spoken, diff)
+
+    HUB.publish("state", _build_full_snapshot())
+    return {"injected": req.mode, "state": after, "spoken_text": spoken, "diff": diff}
+
+
+@app.post("/agent/heal")
+def agent_heal(req: HealIn | None = None, source: str = "operator") -> dict[str, Any]:
+    req = req or HealIn()
+    t0 = time.perf_counter()
+    inc_id = f"INC-{uuid.uuid4().hex[:8].upper()}"
+
+    with _state_lock:
+        before = dict(STATE)
+        active_fault = STATE["fault_mode"]
+        telemetry = {
+            "fault_mode": active_fault,
+            "pending_orders": STATE["pending_orders"],
+            "delayed_burst": STATE["delayed_burst"],
+        }
+        already_healthy = _healthy()
+
+    if already_healthy:
+        report: dict[str, Any] = {
+            "incident_id": inc_id,
+            "target": "on-prem",
+            "brain_provider": "local-learning-brain",
+            "fault_mode": active_fault,
+            "lifecycle_state": "NOMINAL",
+            "verification_result": "PASS",
+            "friday_briefing": "FRIDAY: All clear. On-Prem journey verified PASS.",
+        }
+        spoken = "All systems on On-Prem Core are already nominal. No changes were needed."
+        _record_incident(inc_id, report)
+        return report
+
+    brain_used, plan = BRAIN.reason(telemetry, req.preferred_brain, target="on-prem")
+    action = plan["action"]
+    learned_note = ""
+    if plan.get("learned_from_history") and plan.get("past_incident_ref"):
+        learned_note = f" Learned from past incident {plan['past_incident_ref']} ({plan.get('past_success_rate_pct', 0)}% success)."
+
+    with _state_lock:
+        needs_approval = bool(plan["requires_approval"]) and not (req.approve_high_risk or STATE["approved_high_risk"])
+        if needs_approval:
             STATE["flap_count"] += 1
-            explanation = f"High-risk '{action}' needs operator approval before schema/lock reset."
+            after = dict(STATE)
+            explanation = f"High-risk '{action}' needs operator approval before schema/lock reset.{learned_note}"
+            spoken = (
+                f"Holding for your approval on On-Prem Core. Detected {active_fault.replace('_', ' ')}. "
+                f"Proposed high-risk action is {action.replace('_', ' ')}. Click Approve and Heal to proceed."
+            )
             report = {
                 "incident_id": inc_id,
+                "target": "on-prem",
                 "brain_provider": brain_used,
+                "fault_mode": active_fault,
                 "lifecycle_state": "PENDING_APPROVAL",
+                "proposed_action": action,
+                "confidence": plan.get("confidence", 0.9),
+                "learned_from_history": plan.get("learned_from_history", False),
+                "past_incident_ref": plan.get("past_incident_ref"),
+                "fallback_reason": plan.get("fallback_reason"),
                 "verification_result": "FAIL",
                 "operator_explanation": explanation,
                 "friday_briefing": f"FRIDAY: Holding for human approval. {explanation}",
             }
+            diff = _compute_diff(before, after, ("flap_count",))
+            category = "approval_required"
         else:
-            if action == "reset_schema_migration":
-                STATE["approved_high_risk"] = True
+            # Single-use high-risk approval: consume immediately after executing
+            STATE["approved_high_risk"] = False
             STATE["pending_orders"] = 3 if req.force_partial_after_fix else 0
             STATE["delayed_burst"] = 0
             STATE["fault_mode"] = "none"
             probe_ok = _issue_ticket_idempotent(f"verify-{inc_id}", f"VERIFY-{inc_id}")
-            if probe_ok and _healthy():
-                state, ver, exp = "RESOLVED", "PASS", None
+            mttr_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            after = dict(STATE)
+            is_clean = probe_ok and (STATE["fault_mode"] == "none" and STATE["pending_orders"] == 0 and STATE["delayed_burst"] == 0)
+
+            if is_clean:
+                state_val, ver, exp = "RESOLVED", "PASS", None
+                MEMORY.ack_alerts_for_target("on-prem")
+                MONITOR.clear_gate_flag("on-prem")
+                spoken = (
+                    f"{'Auto-recovery' if source == 'auto-healer' else 'Recovery'} complete on On-Prem Core. "
+                    f"Executed {action.replace('_', ' ')}. Pending orders dropped from {before['pending_orders']} to 0. "
+                    f"Verification passed."
+                )
             elif probe_ok:
-                state, ver, exp = "PARTIAL_RECOVERED", "PARTIAL", f"{STATE['pending_orders']} orders still pending."
+                state_val, ver, exp = "PARTIAL_RECOVERED", "PARTIAL", f"{STATE['pending_orders']} orders still pending."
+                spoken = (
+                    f"Partial recovery on On-Prem Core using {action.replace('_', ' ')}. "
+                    f"{STATE['pending_orders']} orders are still pending and need another heal pass."
+                )
             else:
-                state, ver, exp = "ESCALATED", "FAIL", "Synthetic verification probe failed."
+                state_val, ver, exp = "ESCALATED", "FAIL", "Synthetic verification probe failed."
+                spoken = f"Escalation required on On-Prem Core. Verification probe failed after {action.replace('_', ' ')}."
+
             report = {
                 "incident_id": inc_id,
+                "target": "on-prem",
                 "brain_provider": brain_used,
-                "lifecycle_state": state,
+                "fault_mode": active_fault,
+                "lifecycle_state": state_val,
                 "authorized_action": action,
+                "confidence": plan.get("confidence", 0.9),
+                "mttr_ms": mttr_ms,
+                "learned_from_history": plan.get("learned_from_history", False),
+                "past_incident_ref": plan.get("past_incident_ref"),
+                "fallback_reason": plan.get("fallback_reason"),
                 "verification_result": ver,
-                "operator_explanation": exp,
-                "friday_briefing": f"FRIDAY: {state} ({ver})." + (f" {exp}" if exp else " Flow verified."),
+                "operator_explanation": (f"{exp}{learned_note}" if exp else (learned_note.strip() or None)),
+                "friday_briefing": f"FRIDAY: {state_val} ({ver})." + (f" {exp}" if exp else f" Flow verified.{learned_note}"),
+                "source": source,
             }
+            diff = _compute_diff(before, after, ("fault_mode", "pending_orders", "delayed_burst", "tickets_issued"))
+            category = "auto_heal" if source == "auto-healer" else "heal"
 
-    conn.execute("INSERT OR REPLACE INTO incidents VALUES (?, ?, ?, ?)", (inc_id, report["lifecycle_state"], report.get("brain_provider", "local"), json.dumps(report)))
-    conn.commit()
+    mttr_val = float(report.get("mttr_ms", 0.0))
+    MEMORY.record_outcome(
+        target="on-prem",
+        fault_mode=active_fault,
+        action=action,
+        lifecycle_state=report["lifecycle_state"],
+        incident_id=inc_id,
+        mttr_ms=mttr_val,
+        lesson=report.get("operator_explanation"),
+    )
+    _record_incident(inc_id, report)
+    _emit_change(
+        source=source,
+        target="on-prem",
+        category=category,
+        summary=f"{report['lifecycle_state']}: {action} ({active_fault})",
+        spoken_text=spoken,
+        diff=diff,
+    )
+    HUB.publish("state", _build_full_snapshot())
     return report
 
 
-@app.get("/ui", response_class=HTMLResponse)
-def ui() -> str:
-    return """
-    <html><body style="font-family:sans-serif;background:#0b1020;color:#e6edf3;padding:24px;">
-      <h2>ZYNORA · INFRA-01 · FRIDAY</h2>
-      <button onclick="fault('silent_ticket_drop')">Inject Silent Drop</button>
-      <button onclick="fault('replay_burst')">Inject Replay Burst</button>
-      <button onclick="fault('db_lock_corruption')">Inject DB Lock</button>
-      <button onclick="heal(false,false)">FRIDAY Heal</button>
-      <button onclick="heal(true,false)">Approve & Heal</button>
-      <button onclick="heal(false,true)">Partial Recovery</button>
-      <h3 id="banner">FRIDAY: Ready</h3>
-      <pre id="out"></pre>
-      <script>
-        async function fault(mode){ const r = await fetch('/sim/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})}); document.getElementById('out').textContent = JSON.stringify(await r.json(),null,2); }
-        async function heal(approve_high_risk,force_partial_after_fix){ const r = await fetch('/agent/heal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({approve_high_risk,force_partial_after_fix})}); const d = await r.json(); document.getElementById('banner').textContent = d.friday_briefing; document.getElementById('out').textContent = JSON.stringify(d,null,2); }
-      </script>
-    <script>
-const ACTION_CONFIG = {
-  silent_drop: { url: "/sim/fault", body: { mode: "silent_drop", pending_orders: 15, delayed_burst: 0 } },
-  replay_burst: { url: "/sim/fault", body: { mode: "replay_burst", pending_orders: 12, delayed_burst: 6 } },
-  db_lock: { url: "/sim/fault", body: { mode: "db_lock", pending_orders: 20, delayed_burst: 4 } },
-  friday_heal: { url: "/agent/heal", body: { approve_high_risk: false, preferred_brain: "auto", force_partial_after_fix: false } },
-  approve_heal: { url: "/agent/heal", body: { approve_high_risk: true, preferred_brain: "auto", force_partial_after_fix: false } },
-  partial_recovery: { url: "/agent/heal", body: { approve_high_risk: false, preferred_brain: "auto", force_partial_after_fix: true } },
-};
-
-function renderTopCards(data, rows = []) {
-  const latest = rows[0] || {};
-  const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
-  setText("card-fault-mode", data?.fault_mode ?? latest?.fault_mode ?? "none");
-  setText("card-lifecycle", data?.lifecycle_state ?? latest?.state ?? "NOMINAL");
-  setText("card-verification", data?.verification_result ?? (data?.journey_verified === true ? "PASS" : latest?.result ?? "PENDING"));
-  setText("card-pending", data?.remaining_issues?.length ?? data?.pending_orders ?? 0);
-}
-
-async function runAction(actionKey) {
-  const cfg = ACTION_CONFIG[actionKey];
-  const jsonBox = document.getElementById("latest-json");
-  if (!cfg) return;
-  try {
-    const res = await fetch(cfg.url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cfg.body),
-    });
-    const data = await res.json();
-    if (jsonBox) jsonBox.textContent = JSON.stringify(data, null, 2);
-    await loadIncidents(data);
-  } catch (err) {
-    if (jsonBox) jsonBox.textContent = JSON.stringify({ error: String(err) }, null, 2);
-  }
-}
-
-async function loadIncidents(latestActionData = null) {
-  const res = await fetch("/incidents");
-  const rows = await res.json();
-  const list = Array.isArray(rows) ? rows : (rows.incidents || []);
-  renderTopCards(latestActionData, list);
-}
-
-window.addEventListener("DOMContentLoaded", () => loadIncidents(null));
-</script>
-<script>
-(function () {
-  function fixAuditTable() {
-    const tbody = document.querySelector("table tbody");
-    if (!tbody) return;
-    const rows = Array.from(tbody.querySelectorAll("tr"));
-    rows.forEach((tr) => {
-      const cells = Array.from(tr.children);
-      if (cells.length < 4) return;
-      const actionCell = cells[3];
-      const txt = (actionCell.textContent || "").trim();
-      if (!txt || txt === "undefined" || txt === "null") {
-        actionCell.textContent = "-";
-      }
-    });
-  }
-  const origFetch = window.fetch;
-  window.fetch = async function (...args) {
-    const res = await origFetch.apply(this, args);
-    setTimeout(fixAuditTable, 80);
-    return res;
-  };
-  document.addEventListener("DOMContentLoaded", () => setTimeout(fixAuditTable, 120));
-})();
-</script>
-</body></html>
-    """
+@app.post("/agent/approve-heal")
+def agent_approve_heal(req: HealIn | None = None) -> dict[str, Any]:
+    req = req or HealIn()
+    return agent_heal(
+        HealIn(
+            approve_high_risk=True,
+            preferred_brain=req.preferred_brain,
+            force_partial_after_fix=req.force_partial_after_fix,
+        ),
+        source="operator-approved",
+    )
 
 
+@app.post("/agent/partial-recover")
+def agent_partial_recover(req: HealIn | None = None) -> dict[str, Any]:
+    req = req or HealIn()
+    return agent_heal(
+        HealIn(
+            approve_high_risk=req.approve_high_risk,
+            preferred_brain=req.preferred_brain,
+            force_partial_after_fix=True,
+        ),
+        source="operator-partial",
+    )
+
+
+def _heal_cloud_target(provider: str, req: HealIn, source: str = "operator") -> dict[str, Any]:
+    if provider == "on-prem":
+        return agent_heal(req, source=source)
+    if provider not in ("aws", "azure"):
+        raise HTTPException(status_code=404, detail=f"Unknown cloud provider '{provider}'")
+
+    t0 = time.perf_counter()
+    st = CLOUDS.get_cloud_state(provider)
+    active_fault = st["fault_mode"]
+    inc_id = f"INC-{uuid.uuid4().hex[:8].upper()}"
+
+    if active_fault == "none" and int(st.get("pending_messages", 0)) == 0:
+        return {
+            "incident_id": inc_id,
+            "target": provider,
+            "brain_provider": "local-learning-brain",
+            "fault_mode": "none",
+            "lifecycle_state": "NOMINAL",
+            "verification_result": "PASS",
+            "friday_briefing": f"FRIDAY: {provider.upper()} is healthy. No action required.",
+        }
+
+    brain_used, plan = BRAIN.reason(st, req.preferred_brain, target=provider)
+    action = plan["action"]
+    learned_note = ""
+    if plan.get("learned_from_history") and plan.get("past_incident_ref"):
+        learned_note = f" Learned from {plan['past_incident_ref']} ({plan.get('past_success_rate_pct', 0)}% success)."
+
+    needs_approval = bool(plan["requires_approval"]) and not req.approve_high_risk
+    if needs_approval:
+        explanation = f"{provider.upper()} high-risk action '{action}' requires operator approval.{learned_note}"
+        spoken = (
+            f"Approval needed for {provider.upper()}. Detected {active_fault.replace('_', ' ')}. "
+            f"Proposed action is {action.replace('_', ' ')}. Please approve to execute."
+        )
+        report = {
+            "incident_id": inc_id,
+            "target": provider,
+            "brain_provider": brain_used,
+            "fault_mode": active_fault,
+            "lifecycle_state": "PENDING_APPROVAL",
+            "proposed_action": action,
+            "confidence": plan.get("confidence", 0.9),
+            "learned_from_history": plan.get("learned_from_history", False),
+            "past_incident_ref": plan.get("past_incident_ref"),
+            "verification_result": "FAIL",
+            "operator_explanation": explanation,
+            "friday_briefing": f"FRIDAY: Holding {provider.upper()} for approval. {explanation}",
+            "source": source,
+        }
+        diff = {}
+        category = "approval_required"
+    else:
+        before, after = CLOUDS.resolve_fault(provider, action=action, partial=req.force_partial_after_fix)
+        mttr_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if req.force_partial_after_fix:
+            state_val, ver, exp = "PARTIAL_RECOVERED", "PARTIAL", f"{after['pending_messages']} messages still queued on {provider.upper()}."
+            spoken = f"Partial recovery on {provider.upper()}. {after['pending_messages']} messages remain queued."
+        else:
+            state_val, ver, exp = "RESOLVED", "PASS", None
+            MEMORY.ack_alerts_for_target(provider)
+            MONITOR.clear_gate_flag(provider)
+            spoken = (
+                f"{'Auto-recovery' if source == 'auto-healer' else 'Recovery'} succeeded on {provider.upper()}. "
+                f"Executed {action.replace('_', ' ')}. Health score jumped from {before['health_score']} to {after['health_score']}."
+            )
+        report = {
+            "incident_id": inc_id,
+            "target": provider,
+            "brain_provider": brain_used,
+            "fault_mode": active_fault,
+            "lifecycle_state": state_val,
+            "authorized_action": action,
+            "confidence": plan.get("confidence", 0.9),
+            "mttr_ms": mttr_ms,
+            "learned_from_history": plan.get("learned_from_history", False),
+            "past_incident_ref": plan.get("past_incident_ref"),
+            "verification_result": ver,
+            "operator_explanation": (f"{exp}{learned_note}" if exp else (learned_note.strip() or None)),
+            "friday_briefing": f"FRIDAY: {provider.upper()} {state_val} ({ver})." + (f" {exp}" if exp else f" Verified.{learned_note}"),
+            "source": source,
+            "cloud_state": after,
+        }
+        diff = _compute_diff(before, after, ("fault_mode", "status", "pending_messages", "health_score"))
+        category = "auto_heal" if source == "auto-healer" else "heal"
+
+    MEMORY.record_outcome(
+        target=provider,
+        fault_mode=active_fault,
+        action=action,
+        lifecycle_state=report["lifecycle_state"],
+        incident_id=inc_id,
+        mttr_ms=float(report.get("mttr_ms", 0.0)),
+        lesson=report.get("operator_explanation"),
+    )
+    _record_incident(inc_id, report)
+    _emit_change(
+        source=source,
+        target=provider,
+        category=category,
+        summary=f"{provider.upper()} {report['lifecycle_state']}: {action}",
+        spoken_text=spoken,
+        diff=diff,
+    )
+    HUB.publish("state", _build_full_snapshot())
+    return report
+
+
+@app.get("/clouds")
+def list_clouds() -> dict[str, Any]:
+    clouds = _snapshot_clouds()
+    return {
+        "providers": clouds,
+        "predictions": MEMORY.predict_risks(clouds, False),
+        "simulation_only": True,
+    }
+
+
+@app.get("/clouds/{provider}/health")
+def cloud_health(provider: str) -> dict[str, Any]:
+    if provider not in CLOUD_CATALOG:
+        raise HTTPException(status_code=404, detail=f"Unknown provider '{provider}'")
+    clouds = _snapshot_clouds()
+    return {"provider": provider, **clouds[provider]}
+
+
+@app.post("/clouds/{provider}/fault")
+def cloud_fault(provider: str, req: CloudFaultIn) -> dict[str, Any]:
+    if provider == "on-prem":
+        try:
+            fault_in = FaultIn(mode=req.mode, pending_orders=req.pending_messages)  # type: ignore[arg-type]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return sim_fault(fault_in)
+    try:
+        before, after = CLOUDS.inject_fault(provider, req.mode, req.pending_messages)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    MONITOR.clear_gate_flag(provider)
+    diff = _compute_diff(before, after, ("fault_mode", "status", "pending_messages", "health_score"))
+    if req.mode == "none":
+        MEMORY.ack_alerts_for_target(provider)
+        spoken = f"{provider.upper()} has been reset to healthy."
+        _emit_change("operator", provider, "reset", f"Reset {provider.upper()} to healthy", spoken, diff)
+    else:
+        spoken = (
+            f"Alert on {provider.upper()}. Injected {req.mode.replace('_', ' ')} "
+            f"with {after['pending_messages']} pending items and health score {after['health_score']}."
+        )
+        _emit_change("simulator", provider, "fault_injected", f"{provider.upper()} fault: {req.mode}", spoken, diff)
+
+    HUB.publish("state", _build_full_snapshot())
+    return {"provider": provider, "injected": req.mode, "state": after, "spoken_text": spoken, "diff": diff}
+
+
+@app.post("/clouds/{provider}/heal")
+def cloud_heal(provider: str, req: HealIn | None = None) -> dict[str, Any]:
+    return _heal_cloud_target(provider, req or HealIn(), source="operator")
+
+
+@app.get("/monitor/status")
+def monitor_status() -> dict[str, Any]:
+    return MONITOR.status()
+
+
+@app.post("/monitor/config")
+def monitor_config(req: MonitorConfigIn) -> dict[str, Any]:
+    st = MONITOR.configure(
+        auto_heal_enabled=req.auto_heal_enabled,
+        interval_seconds=req.interval_seconds,
+    )
+    spoken = (
+        f"Autonomous auto-recovery is now {'enabled' if st['auto_heal_enabled'] else 'paused'}, "
+        f"checking every {int(st['interval_seconds'])} seconds."
+    )
+    _emit_change("operator", "system", "monitor_config", spoken, spoken, st)
+    HUB.publish("state", _build_full_snapshot())
+    return {"monitor": st, "spoken_text": spoken}
+
+
+@app.post("/monitor/tick")
+def monitor_tick() -> dict[str, Any]:
+    return MONITOR.run_tick()
+
+
+@app.get("/telemetry")
+def get_telemetry(target: str | None = None, limit: int = 30) -> dict[str, Any]:
+    if target and target not in CLOUD_CATALOG:
+        raise HTTPException(status_code=404, detail=f"Unknown target '{target}'")
+    return {"samples": MEMORY.get_telemetry(target=target, limit=limit)}
+
+
+@app.get("/alerts")
+def get_alerts(include_ack: bool = False, limit: int = 30) -> list[dict[str, Any]]:
+    return MEMORY.list_alerts(include_ack=include_ack, limit=limit)
+
+
+@app.post("/alerts/{alert_id}/ack")
+def ack_alert(alert_id: str) -> dict[str, Any]:
+    ok = MEMORY.ack_alert(alert_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Alert '{alert_id}' not found")
+    _emit_change("operator", "system", "alert_ack", f"Acknowledged alert {alert_id}", f"Alert {alert_id} acknowledged.", {"alert_id": alert_id})
+    HUB.publish("state", _build_full_snapshot())
+    return {"acknowledged": True, "alert_id": alert_id}
+
+
+@app.get("/ai/memory")
+def get_ai_memory(limit: int = 50) -> dict[str, Any]:
+    items = MEMORY.list_memory(limit)
+    return {"count": len(items), "patterns": items}
+
+
+@app.get("/ai/predict")
+def get_ai_predictions() -> dict[str, Any]:
+    clouds = _snapshot_clouds()
+    return {"predictions": MEMORY.predict_risks(clouds, False)}
+
+
+@app.get("/changes")
+def get_changes(limit: int = 30) -> list[dict[str, Any]]:
+    return MEMORY.list_changes(limit)
+
+
+@app.get("/events/stream")
+async def events_stream() -> StreamingResponse:
+    return StreamingResponse(
+        HUB.stream(initial_payload=_build_full_snapshot()),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+from zynora_extras import router as extras_router
 from zynora_ui import router as ui_router
+
+app.include_router(extras_router)
 app.include_router(ui_router)
 
-import sqlite3
-from datetime import datetime, timezone
 
-def _audit_conn():
-    conn = sqlite3.connect("zynora_infra01.db")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS incident_audit (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            incident_id TEXT NOT NULL,
-            fault_mode TEXT NOT NULL,
-            lifecycle_state TEXT NOT NULL,
-            verification_result TEXT,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    return conn
+if __name__ == "__main__":
+    import uvicorn
 
-@app.get("/incidents")
-def get_incidents(limit: int = 20):
-    with _audit_conn() as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT * FROM incident_audit ORDER BY id DESC LIMIT ?",
-            (max(1, min(limit, 100)),),
-        ).fetchall()
-    return {"count": len(rows), "items": [dict(r) for r in rows]}
-
-from fastapi.responses import HTMLResponse
-
-@app.get("/ui-dash", response_class=HTMLResponse)
-def zynora_dashboard():
-    return """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>ZYNORA · INFRA-01 · FRIDAY</title>
-  <style>
-    :root{--bg:#0b1020;--panel:#131b31;--line:#263354;--text:#e8eefc;--muted:#9fb0d4;--info:#2563eb;}
-    *{box-sizing:border-box;font-family:Segoe UI,system-ui,sans-serif}
-    body{margin:0;background:var(--bg);color:var(--text);padding:20px}
-    .wrap{max-width:1160px;margin:0 auto}
-    .top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;align-items:center;margin-bottom:16px}
-    h1{margin:0;font-size:22px;letter-spacing:.5px}
-    .sub{color:var(--muted);font-size:13px}
-    .btns{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
-    button{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:9px 13px;border-radius:8px;cursor:pointer;font-weight:600}
-    button.pri{background:var(--info);border-color:var(--info)}
-    .grid{display:grid;grid-template-columns:repeat(4,minmax(180px,1fr));gap:12px;margin-bottom:16px}
-    .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
-    .k{font-size:12px;color:var(--muted);text-transform:uppercase}
-    .v{font-size:22px;font-weight:700;margin-top:6px}
-    .badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700}
-    .ok{background:#14532d;color:#86efac}.warn{background:#451a03;color:#fcd34d}.bad{background:#450a0a;color:#fca5a5}.info{background:#172554;color:#93c5fd}
-    .two{display:grid;grid-template-columns:1fr 1.4fr;gap:12px}
-    table{width:100%;border-collapse:collapse;font-size:13px}
-    th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}
-    th{color:var(--muted);font-weight:600}
-    pre{margin:0;background:#090d1a;border:1px solid var(--line);border-radius:8px;padding:12px;font-size:12px;overflow:auto;max-height:300px}
-    @media(max-width:900px){.grid,.two{grid-template-columns:1fr}}
-  </style>
-</head>
-<body>
-<div class="wrap">
-  <div class="top">
-    <div>
-      <h1>ZYNORA · INFRA-01 · FRIDAY</h1>
-      <div class="sub" id="briefing">FRIDAY: Ready</div>
-    </div>
-    <div class="sub">DB: <code>zynora_infra01.db</code> · Audit: <a href="/incidents" style="color:#93c5fd">/incidents</a></div>
-  </div>
-  <div class="btns">
-    <button onclick="runAction('/sim/fault?mode=silent_drop','POST')">Inject Silent Drop</button>
-    <button onclick="runAction('/sim/fault?mode=replay_burst','POST')">Inject Replay Burst</button>
-    <button onclick="runAction('/sim/fault?mode=db_lock','POST')">Inject DB Lock</button>
-    <button class="pri" onclick="runAction('/agent/heal','POST')">FRIDAY Heal</button>
-    <button onclick="runAction('/agent/approve-heal','POST')">Approve &amp; Heal</button>
-    <button onclick="runAction('/agent/partial-recover','POST')">Partial Recovery</button>
-    <button onclick="refreshAll()">Refresh</button>
-  </div>
-  <div class="grid">
-    <div class="card"><div class="k">Fault Mode</div><div class="v" id="fault_mode">-</div></div>
-    <div class="card"><div class="k">Lifecycle State</div><div class="v" id="lifecycle_state">-</div></div>
-    <div class="card"><div class="k">Verification</div><div class="v" id="verification">-</div></div>
-    <div class="card"><div class="k">Pending / Delayed</div><div class="v" id="orders">-</div></div>
-  </div>
-  <div class="two">
-    <div class="card">
-      <div class="k" style="margin-bottom:8px">Latest Response JSON</div>
-      <pre id="raw_json">Loading...</pre>
-    </div>
-    <div class="card">
-      <div class="k" style="margin-bottom:8px">Incident Audit Trail</div>
-      <table>
-        <thead><tr><th>ID</th><th>State</th><th>Result</th><th>Action</th></tr></thead>
-        <tbody id="audit_rows"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-<script>
-function badgeClass(val){
-  const s = String(val||'').toUpperCase();
-  if(s.includes('NOMINAL')||s.includes('RESOLVED')||s==='PASS') return 'badge ok';
-  if(s.includes('PENDING')||s.includes('PARTIAL')) return 'badge warn';
-  if(s.includes('FAIL')||s.includes('LOCK')||s.includes('ERROR')) return 'badge bad';
-  return 'badge info';
-}
-async function runAction(url, method='GET'){
-  try{
-    const res = await fetch(url, {method});
-    const data = await res.json();
-    document.getElementById('raw_json').textContent = JSON.stringify(data, null, 2);
-    if(data.friday_briefing) document.getElementById('briefing').textContent = data.friday_briefing;
-    const st = data.state || data;
-    if(st.fault_mode) document.getElementById('fault_mode').textContent = st.fault_mode;
-    if(data.lifecycle_state) document.getElementById('lifecycle_state').innerHTML = `<span class="${badgeClass(data.lifecycle_state)}">${data.lifecycle_state}</span>`;
-    if(data.verification_result) document.getElementById('verification').innerHTML = `<span class="${badgeClass(data.verification_result)}">${data.verification_result}</span>`;
-    if(st.pending_orders !== undefined) document.getElementById('orders').textContent = `${st.pending_orders} / ${st.delayed_burst ?? 0}`;
-    await loadIncidents();
-  }catch(e){ document.getElementById('raw_json').textContent = String(e); }
-}
-async function loadIncidents(){
-  try{
-    const res = await fetch('/incidents?limit=12');
-    const data = await res.json();
-    const items = Array.isArray(data) ? data : (data.items || []);
-    document.getElementById('audit_rows').innerHTML = items.map(r => `
-      <tr>
-        <td>${r.incident_id ?? r.id ?? '-'}</td>
-        <td><span class="${badgeClass(r.lifecycle_state)}">${r.lifecycle_state ?? '-'}</span></td>
-        <td><span class="${badgeClass(r.verification_result)}">${r.verification_result ?? '-'}</span></td>
-        <td>${r.authorized_action ?? r.action ?? '-'}</td>
-      </tr>
-    `).join('');
-  }catch(_){}
-}
-function refreshAll(){ loadIncidents(); }
-refreshAll();
-</script>
-</body>
-</html>"""
+    uvicorn.run("zynora:app", host="127.0.0.1", port=8000, reload=True)
